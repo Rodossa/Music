@@ -135,18 +135,16 @@ struct CoverFlowView: View {
         let d = CGFloat(slot) - effectivePosition
         let absD = abs(d)
 
-        // Компактное 3D-колесо (выпуклый барабан):
-        // боковые обложки отстоят от центра с небольшим зазором, заметно меньше по размеру
-        // и загибаются внешними краями вглубь по дуге малого радиуса.
-        let theta = max(-2.55, min(2.55, Double(d) * 0.80))
-        let radius = Double(size) * 0.655
-        let xOffset = CGFloat(sin(theta) * radius + tanh(Double(d) * 1.85) * Double(size) * 0.27)
+        // Компактная 3D-дуга с классическим поворотом боковых обложек внутрь к центру
+        let theta = max(-2.55, min(2.55, Double(d) * 0.78))
+        let radius = Double(size) * 0.65
+        let xOffset = CGFloat(sin(theta) * radius + tanh(Double(d) * 1.85) * Double(size) * 0.20)
         let depth = (1.0 - cos(theta)) * 0.5
-        let scale = CGFloat(1.0 / (1.0 + Double(absD) * 0.54 + depth * 1.15))
+        let scale = CGFloat(1.0 / (1.0 + Double(absD) * 0.52 + depth * 1.10))
         let yOffset = CGFloat(-depth * 14.0) - 2
 
-        // Положительный знак для d > 0 (правая сторона) уводит внешний край вглубь экрана
-        let angle = tanh(Double(d) * 1.15) * 74.0
+        // Отрицательный угол для правой стороны (d > 0) поворачивает боковые обложки к центру
+        let angle = -tanh(Double(d) * 1.15) * 72.0
 
         let opacity: Double = {
             if absD <= 0.12 { return 1.0 }
@@ -175,7 +173,6 @@ struct CoverFlowView: View {
                     y: isCenter ? 7 : 4
                 )
 
-            // Компактное отражение без лишнего пустого зазора под обложкой
             coverArtwork(for: track, size: size)
                 .scaleEffect(y: -1)
                 .frame(width: size, height: 22, alignment: .top)
@@ -192,7 +189,7 @@ struct CoverFlowView: View {
         .rotation3DEffect(
             .degrees(angle),
             axis: (x: 0, y: 1, z: 0),
-            perspective: 0.62
+            perspective: 0.58
         )
         .scaleEffect(scale)
         .offset(x: xOffset, y: yOffset)

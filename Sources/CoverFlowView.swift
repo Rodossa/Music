@@ -13,7 +13,7 @@ struct CoverFlowView: View {
     @State private var dragOffset: CGFloat = 0
     @State private var lastHapticSlot: Int = 0
 
-    private let dragStep: CGFloat = 138
+    private let dragStep: CGFloat = 132
     private let haptic = UISelectionFeedbackGenerator()
 
     private var canLoop: Bool {
@@ -46,10 +46,10 @@ struct CoverFlowView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let coverSize = min(geo.size.width * 0.54, 204)
+            let coverSize = min(geo.size.width * 0.50, 190)
             let centerSlot = Int(round(effectivePosition))
-            let low = canLoop ? (centerSlot - 4) : 0
-            let high = canLoop ? (centerSlot + 4) : 0
+            let low = canLoop ? (centerSlot - 3) : 0
+            let high = canLoop ? (centerSlot + 3) : 0
 
             ZStack {
                 if !tracks.isEmpty {
@@ -135,25 +135,32 @@ struct CoverFlowView: View {
         let d = CGFloat(slot) - effectivePosition
         let absD = abs(d)
 
-        // Зацикленная 3D-перспектива барабана/колеса: обложки плавно загибаются вдаль по кругу
-        let theta = max(-2.4, min(2.4, Double(d) * 0.58))
-        let radius = Double(size) * 0.80
-        let xOffset = CGFloat(sin(theta) * radius + tanh(Double(d) * 1.1) * Double(size) * 0.12)
+        // Компактное 3D-колесо (выпуклый барабан):
+        // боковые обложки отстоят от центра с небольшим зазором, заметно меньше по размеру
+        // и загибаются внешними краями вглубь по дуге малого радиуса.
+        let theta = max(-2.55, min(2.55, Double(d) * 0.80))
+        let radius = Double(size) * 0.655
+        let xOffset = CGFloat(sin(theta) * radius + tanh(Double(d) * 1.85) * Double(size) * 0.27)
         let depth = (1.0 - cos(theta)) * 0.5
-        let scale = CGFloat(1.0 / (1.0 + depth * 1.65))
-        let yOffset = CGFloat(-depth * 24.0) - 2
-        let angle = -tanh(Double(d) * 1.05) * 72.0
+        let scale = CGFloat(1.0 / (1.0 + Double(absD) * 0.54 + depth * 1.15))
+        let yOffset = CGFloat(-depth * 14.0) - 2
+
+        // Положительный знак для d > 0 (правая сторона) уводит внешний край вглубь экрана
+        let angle = tanh(Double(d) * 1.15) * 74.0
 
         let opacity: Double = {
-            if absD <= 2.4 { return 1.0 }
-            if absD >= 4.0 { return 0.0 }
-            let t = Double((absD - 2.4) / 1.6)
-            return 1.0 - t * t * (3.0 - 2.0 * t)
+            if absD <= 0.12 { return 1.0 }
+            if absD <= 2.3 {
+                let t = Double((absD - 0.12) / 2.18)
+                return 1.0 - 0.60 * t
+            }
+            if absD >= 3.2 { return 0.0 }
+            let t = Double((absD - 2.3) / 0.9)
+            return 0.40 * (1.0 - t * t * (3.0 - 2.0 * t))
         }()
 
         let isCenter = absD < 0.35
-
-        let shadeOpacity = min(0.26, depth * 0.44)
+        let shadeOpacity = min(0.30, Double(absD) * 0.07 + depth * 0.32)
 
         VStack(spacing: 0) {
             coverArtwork(for: track, size: size)
@@ -162,10 +169,10 @@ struct CoverFlowView: View {
                         .fill(Color.black.opacity(shadeOpacity))
                 )
                 .shadow(
-                    color: Color.black.opacity(isCenter ? 0.28 : 0.14),
-                    radius: isCenter ? 13 : 5,
+                    color: Color.black.opacity(isCenter ? 0.28 : 0.12),
+                    radius: isCenter ? 13 : 4,
                     x: 0,
-                    y: 7
+                    y: isCenter ? 7 : 4
                 )
 
             // Компактное отражение без лишнего пустого зазора под обложкой
@@ -173,7 +180,7 @@ struct CoverFlowView: View {
                 .scaleEffect(y: -1)
                 .frame(width: size, height: 22, alignment: .top)
                 .clipped()
-                .opacity(0.22)
+                .opacity(isCenter ? 0.22 : 0.14)
                 .mask(
                     LinearGradient(
                         colors: [.black, .clear],
@@ -185,7 +192,7 @@ struct CoverFlowView: View {
         .rotation3DEffect(
             .degrees(angle),
             axis: (x: 0, y: 1, z: 0),
-            perspective: 0.72
+            perspective: 0.62
         )
         .scaleEffect(scale)
         .offset(x: xOffset, y: yOffset)

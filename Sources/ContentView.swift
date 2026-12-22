@@ -4,24 +4,28 @@ import UniformTypeIdentifiers
 private enum ActiveSheet: Identifiable {
     case collections
     case search
+    case wifiUpload
     case editor(Track)
 
     var id: String {
         switch self {
         case .collections: return "collections"
         case .search: return "search"
+        case .wifiUpload: return "wifiUpload"
         case .editor(let track): return "editor-\(track.id.uuidString)"
         }
     }
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = LibraryStore()
     @StateObject private var player = AudioPlayer()
 
     @State private var currentIndex: Int = 0
     @State private var activeSheet: ActiveSheet?
     @State private var showFileImporter = false
+    @State private var toastMessage: String?
 
     private var visibleTracks: [Track] {
         store.filteredTracks
@@ -34,27 +38,32 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(white: 0.89), Color(white: 0.79)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
+        GeometryReader { geo in
+            // Гарантированный отступ ниже системного статус-бара (20 pt на iPhone 7 -> старт с >= 36 pt)
+            let topPadding = max(geo.safeAreaInsets.top, 24) + 12
+            let bottomSafe = max(geo.safeAreaInsets.bottom, 16)
+            let topBarHeight: CGFloat = 38
+            let contentCoreHeight: CGFloat = 412
+            let availableHeight = geo.size.height - topPadding - topBarHeight - bottomSafe
+            let extraSpace = max(0, availableHeight - contentCoreHeight)
+            let topGap = max(14, min(36, extraSpace * 0.24))
 
             VStack(spacing: 0) {
                 topBar
+                    .frame(height: topBarHeight)
                     .padding(.horizontal, 18)
-                    .padding(.top, 10)
-                    .padding(.bottom, 6)
+                    .padding(.top, topPadding)
 
                 if visibleTracks.isEmpty {
                     emptyState
+                        .padding(.bottom, bottomSafe)
                 } else {
-                    Spacer(minLength: 10)
+                    Spacer()
+                        .frame(height: topGap)
 
                     CoverFlowView(
                         tracks: visibleTracks,
+                        resetKey: store.selectedCollection,
                         currentIndex: $currentIndex,
                         coverProvider: { store.coverImage(for: $0) },
                         onSelectIndex: { index in
@@ -64,13 +73,13 @@ struct ContentView: View {
                             activeSheet = .editor(track)
                         }
                     )
-                    .frame(height: 310)
+                    .frame(height: 236)
 
                     if let track = activeTrack {
                         Button {
                             activeSheet = .editor(track)
                         } label: {
-                            VStack(spacing: 4) {
+                            VStack(spacing: 3) {
                                 Text(track.title)
                                     .font(.system(size: 20, weight: .semibold))
                                     .foregroundColor(Color(white: 0.13))
@@ -85,19 +94,18 @@ struct ContentView: View {
                             .padding(.horizontal, 28)
                         }
                         .buttonStyle(.plain)
-                        .padding(.top, 4)
+                        .padding(.top, -2)
                     }
 
-                    Spacer(minLength: 16)
-
                     ScrubberBar(
-                        currentTime: isShowingPlayingTrack ? player.currentTime : 0,
-                        duration: isShowingPlayingTrack ? player.duration : 0,
+                        clock: player.clock,
+                        isActive: isShowingPlayingTrack,
                         onBeginScrub: { player.beginScrubbing() },
                         onScrub: { player.scrub(to: $0) },
                         onEndScrub: { player.endScrubbing(at: $0) }
                     )
                     .padding(.horizontal, 34)
+                    .padding(.top, 14)
 
                     Button {
                         handlePlayPauseTap()
@@ -115,15 +123,62 @@ struct ContentView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .padding(.top, 22)
-                    .padding(.bottom, 34)
+                    .padding(.top, 16)
+
+                    Spacer(minLength: bottomSafe + 18)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            .background(
+                LinearGradient(
+                    colors: [Color(white: 0.89), Color(white: 0.79)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .overlay(alignment: .bottom) {
+                if let message = toastMessage {
+                    Text(message)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Color(white: 0.96))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(Color(white: 0.16).opacity(0.88))
+                        .clipShape(Capsule())
+                        .padding(.bottom, bottomSafe + 16)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
         }
+        .ignoresSafeArea()
         .onAppear {
             wirePlayerCallbacks()
             if !visibleTracks.isEmpty && player.currentTrack == nil {
                 selectAndLoad(index: 0, autoPlay: false)
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            player.setTimeUpdatesEnabled(phase == .active)
+            if phase == .active {
+                let added = store.syncRootDocumentsFolder()
+                if added > 0 {
+                    showToast("Добавлено треков: \(added)")
+                    if player.currentTrack == nil, let first = visibleTracks.first {
+                        currentIndex = 0
+                        loadTrack(first, autoPlay: false)
+                    }
+                }
+            }
+        }
+        .onOpenURL { url in
+            if let imported = store.importIncomingURL(url) {
+                showToast("Добавлено: \(imported.title)")
+                if !player.isPlaying {
+                    if let idx = visibleTracks.firstIndex(where: { $0.id == imported.id }) {
+                        currentIndex = idx
+                    }
+                    loadTrack(imported, autoPlay: false)
+                }
             }
         }
         .onChange(of: store.selectedCollection) { _ in
@@ -152,6 +207,8 @@ struct ContentView: View {
                     }
                     if imported.count == 1 {
                         activeSheet = .editor(firstNew)
+                    } else {
+                        showToast("Добавлено треков: \(imported.count)")
                     }
                 }
             }
@@ -159,11 +216,21 @@ struct ContentView: View {
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .collections:
-                CollectionsSheet(store: store)
+                CollectionsSheet(
+                    store: store,
+                    onOpenWiFi: {
+                        activeSheet = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            activeSheet = .wifiUpload
+                        }
+                    }
+                )
             case .search:
                 SearchSheet(store: store) { selectedTrack in
                     jumpToTrack(selectedTrack, autoPlay: true)
                 }
+            case .wifiUpload:
+                WiFiUploadSheet(store: store, player: player)
             case .editor(let track):
                 TrackEditorSheet(
                     track: track,
@@ -209,29 +276,38 @@ struct ContentView: View {
                 HStack(spacing: 5) {
                     Text(store.selectedCollection)
                         .font(.system(size: 15, weight: .medium))
+                        .lineLimit(1)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .foregroundColor(Color(white: 0.22))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(Color(white: 0.94).opacity(0.55))
+                .background(Color(white: 0.94).opacity(0.60))
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)
 
             Spacer()
 
-            HStack(spacing: 14) {
-                Button {
-                    showFileImporter = true
+            HStack(spacing: 8) {
+                Menu {
+                    Button {
+                        activeSheet = .wifiUpload
+                    } label: {
+                        Label("Загрузить по Wi-Fi с ПК", systemImage: "wifi")
+                    }
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("Выбрать из «Файлов»", systemImage: "folder")
+                    }
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 18, weight: .medium))
                         .foregroundColor(Color(white: 0.20))
                         .frame(width: 34, height: 34)
                 }
-                .buttonStyle(.plain)
 
                 Button {
                     activeSheet = .search
@@ -247,7 +323,7 @@ struct ContentView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             Spacer()
             Image(systemName: "music.note.list")
                 .font(.system(size: 46, weight: .light))
@@ -258,9 +334,9 @@ struct ContentView: View {
                 .foregroundColor(Color(white: 0.22))
 
             Button {
-                showFileImporter = true
+                activeSheet = .wifiUpload
             } label: {
-                Text("Загрузить песни")
+                Label("Загрузить по Wi-Fi с ПК", systemImage: "wifi")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(Color(white: 0.95))
                     .padding(.horizontal, 22)
@@ -269,7 +345,29 @@ struct ContentView: View {
                     .clipShape(Capsule())
             }
             .buttonStyle(.plain)
+
+            Button {
+                showFileImporter = true
+            } label: {
+                Text("Или выбрать из «Файлов»")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(Color(white: 0.28))
+            }
+            .buttonStyle(.plain)
             Spacer()
+        }
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            toastMessage = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                if toastMessage == text {
+                    toastMessage = nil
+                }
+            }
         }
     }
 
@@ -327,22 +425,26 @@ struct ContentView: View {
     }
 }
 
+/// Изолированная полоса прогресса: её перерисовка не трогает 3D-карусель CoverFlowView
 private struct ScrubberBar: View {
-    let currentTime: Double
-    let duration: Double
+    @ObservedObject var clock: PlaybackClock
+    let isActive: Bool
     let onBeginScrub: () -> Void
     let onScrub: (Double) -> Void
     let onEndScrub: (Double) -> Void
 
     @State private var isDragging = false
 
+    private var shownTime: Double { isActive ? clock.currentTime : 0 }
+    private var shownDuration: Double { isActive ? clock.duration : 0 }
+
     private var progress: CGFloat {
-        guard duration > 0 else { return 0 }
-        return CGFloat(max(0, min(1, currentTime / duration)))
+        guard shownDuration > 0 else { return 0 }
+        return CGFloat(max(0, min(1, shownTime / shownDuration)))
     }
 
     var body: some View {
-        VStack(spacing: 7) {
+        VStack(spacing: 6) {
             GeometryReader { geo in
                 let width = geo.size.width
                 ZStack(alignment: .leading) {
@@ -364,28 +466,28 @@ private struct ScrubberBar: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            guard duration > 0 else { return }
+                            guard shownDuration > 0 else { return }
                             if !isDragging {
                                 isDragging = true
                                 onBeginScrub()
                             }
                             let ratio = max(0, min(1, value.location.x / width))
-                            onScrub(Double(ratio) * duration)
+                            onScrub(Double(ratio) * shownDuration)
                         }
                         .onEnded { value in
-                            guard duration > 0 else { return }
+                            guard shownDuration > 0 else { return }
                             let ratio = max(0, min(1, value.location.x / width))
                             isDragging = false
-                            onEndScrub(Double(ratio) * duration)
+                            onEndScrub(Double(ratio) * shownDuration)
                         }
                 )
             }
             .frame(height: 24)
 
             HStack {
-                Text(formatTime(currentTime))
+                Text(formatTime(shownTime))
                 Spacer()
-                Text(formatTime(duration))
+                Text(formatTime(shownDuration))
             }
             .font(.system(size: 11, weight: .medium).monospacedDigit())
             .foregroundColor(Color(white: 0.38))
@@ -401,6 +503,7 @@ private struct ScrubberBar: View {
 
 private struct CollectionsSheet: View {
     @ObservedObject var store: LibraryStore
+    let onOpenWiFi: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var newName = ""
 
@@ -435,6 +538,12 @@ private struct CollectionsSheet: View {
                 }
 
                 Section {
+                    Button {
+                        onOpenWiFi()
+                    } label: {
+                        Label("Загрузить треки по Wi-Fi с ПК", systemImage: "wifi")
+                    }
+
                     Button("Проверить папку music в «Файлах»") {
                         store.syncRootDocumentsFolder()
                         dismiss()

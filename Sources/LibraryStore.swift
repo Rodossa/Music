@@ -5,6 +5,8 @@ import AVFoundation
 final class LibraryStore: ObservableObject {
     static let allTracksCollection = "Все треки"
     static let defaultCollection = "Основная"
+    private static let allowedExt: Set<String> = ["mp3", "m4a", "wav", "flac", "aac", "aiff"]
+    private static let reservedFolders: Set<String> = ["Audio", "Covers", "Inbox"]
 
     @Published var tracks: [Track] = []
     @Published var collections: [String] = [LibraryStore.defaultCollection]
@@ -21,6 +23,7 @@ final class LibraryStore: ObservableObject {
     private var libraryURL: URL { documentsDir.appendingPathComponent("library.json") }
 
     init() {
+        imageCache.countLimit = 80
         createFoldersIfNeeded()
         load()
         syncRootDocumentsFolder()
@@ -51,11 +54,16 @@ final class LibraryStore: ObservableObject {
         return image
     }
 
+    func coverData(for track: Track) -> Data? {
+        guard let fileName = track.coverFileName else { return nil }
+        let url = coversDir.appendingPathComponent(fileName)
+        return try? Data(contentsOf: url)
+    }
+
     @discardableResult
-    func importAudioFiles(urls: [URL]) -> [Track] {
-        let targetCollection = (selectedCollection == Self.allTracksCollection)
-            ? (collections.first ?? Self.defaultCollection)
-            : selectedCollection
+    func importAudioFiles(urls: [URL], collectionOverride: String? = nil) -> [Track] {
+        let rawTarget = collectionOverride ?? selectedCollection
+        let targetCollection = resolveCollection(rawTarget)
 
         var imported: [Track] = []
         for url in urls {
@@ -74,25 +82,110 @@ final class LibraryStore: ObservableObject {
         return imported
     }
 
-    func syncRootDocumentsFolder() {
-        let allowedExt: Set<String> = ["mp3", "m4a", "wav", "flac", "aac", "aiff"]
+    @discardableResult
+    func importIncomingURL(_ url: URL) -> Track? {
+        let ext = url.pathExtension.lowercased()
+        guard Self.allowedExt.contains(ext) else { return nil }
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+
+        let targetCollection = resolveCollection(selectedCollection)
+        let moveIfInbox = url.path.contains("/Documents/Inbox/")
+        guard let track = ingestFile(
+            from: url,
+            collection: targetCollection,
+            moveOriginal: moveIfInbox
+        ) else {
+            return nil
+        }
+
+        tracks.append(track)
+        save()
+        return track
+    }
+
+    @discardableResult
+    func importUploadedTempFile(
+        tempURL: URL,
+        originalFileName: String,
+        collectionName: String?
+    ) -> Track? {
+        let ext = URL(fileURLWithPath: originalFileName).pathExtension.lowercased()
+        guard Self.allowedExt.contains(ext) else {
+            try? fm.removeItem(at: tempURL)
+            return nil
+        }
+
+        let targetCollection = resolveCollection(collectionName ?? selectedCollection)
+        let displayFallback = URL(fileURLWithPath: originalFileName).deletingPathExtension().lastPathComponent
+        let track = ingestFile(
+            from: tempURL,
+            collection: targetCollection,
+            moveOriginal: true,
+            forcedExtension: ext,
+            forcedFallbackTitle: displayFallback
+        )
+        if let created = track {
+            tracks.append(created)
+            save()
+        } else {
+            try? fm.removeItem(at: tempURL)
+        }
+        return track
+    }
+
+    /// Подхватывает аудиофайлы из корня папки music и из подпапок (имя подпапки = название коллекции)
+    @discardableResult
+    func syncRootDocumentsFolder() -> Int {
         guard let items = try? fm.contentsOfDirectory(
             at: documentsDir,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
-        ) else { return }
+        ) else { return 0 }
 
-        var added = false
+        var addedCount = 0
+
         for url in items {
-            let ext = url.pathExtension.lowercased()
-            if allowedExt.contains(ext) {
-                if let track = ingestFile(from: url, collection: Self.defaultCollection, moveOriginal: true) {
-                    tracks.append(track)
-                    added = true
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+            let isDir = values?.isDirectory ?? false
+
+            if isDir {
+                let folderName = url.lastPathComponent
+                if Self.reservedFolders.contains(folderName) {
+                    continue
+                }
+                let collectionName = resolveCollection(folderName)
+                guard let subItems = try? fm.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+
+                for fileURL in subItems {
+                    let ext = fileURL.pathExtension.lowercased()
+                    if Self.allowedExt.contains(ext) {
+                        if let track = ingestFile(from: fileURL, collection: collectionName, moveOriginal: true) {
+                            tracks.append(track)
+                            addedCount += 1
+                        }
+                    }
+                }
+            } else {
+                let ext = url.pathExtension.lowercased()
+                if Self.allowedExt.contains(ext) {
+                    if let track = ingestFile(from: url, collection: Self.defaultCollection, moveOriginal: true) {
+                        tracks.append(track)
+                        addedCount += 1
+                    }
                 }
             }
         }
-        if added { save() }
+
+        if addedCount > 0 { save() }
+        return addedCount
     }
 
     func updateTrack(
@@ -124,21 +217,35 @@ final class LibraryStore: ObservableObject {
             }
             tracks[idx].coverFileName = nil
         } else if let newCover = newCover {
-            if let oldName = tracks[idx].coverFileName {
-                try? fm.removeItem(at: coversDir.appendingPathComponent(oldName))
-                imageCache.removeObject(forKey: oldName as NSString)
-            }
-            let square = squareCoverImage(newCover, size: 600)
-            let fileName = "\(track.id.uuidString)_\(Int(Date().timeIntervalSince1970)).jpg"
-            let dest = coversDir.appendingPathComponent(fileName)
-            if let data = square.jpegData(compressionQuality: 0.85) {
-                try? data.write(to: dest)
-                imageCache.setObject(square, forKey: fileName as NSString)
-                tracks[idx].coverFileName = fileName
-            }
+            saveCoverImage(newCover, atTrackIndex: idx)
         }
 
         save()
+    }
+
+    @discardableResult
+    func updateTrackCover(id: UUID, imageData: Data) -> Track? {
+        guard let image = UIImage(data: imageData),
+              let idx = tracks.firstIndex(where: { $0.id == id }) else {
+            return nil
+        }
+        saveCoverImage(image, atTrackIndex: idx)
+        save()
+        return tracks[idx]
+    }
+
+    @discardableResult
+    func renameTrack(id: UUID, newTitle: String, newCollection: String? = nil) -> Track? {
+        guard let idx = tracks.firstIndex(where: { $0.id == id }) else { return nil }
+        let cleanedTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedTitle.isEmpty {
+            tracks[idx].title = cleanedTitle
+        }
+        if let col = newCollection {
+            tracks[idx].collectionName = resolveCollection(col)
+        }
+        save()
+        return tracks[idx]
     }
 
     func deleteTrack(_ track: Track) {
@@ -149,6 +256,11 @@ final class LibraryStore: ObservableObject {
             imageCache.removeObject(forKey: coverName as NSString)
         }
         save()
+    }
+
+    func deleteTrack(id: UUID) {
+        guard let track = tracks.first(where: { $0.id == id }) else { return }
+        deleteTrack(track)
     }
 
     func addCollection(_ rawName: String) {
@@ -172,9 +284,44 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
-    private func ingestFile(from sourceURL: URL, collection: String, moveOriginal: Bool) -> Track? {
+    // MARK: - Private
+
+    private func resolveCollection(_ rawName: String) -> String {
+        let cleaned = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == Self.allTracksCollection {
+            return collections.first ?? Self.defaultCollection
+        }
+        if !collections.contains(cleaned) {
+            collections.append(cleaned)
+        }
+        return cleaned
+    }
+
+    private func saveCoverImage(_ image: UIImage, atTrackIndex idx: Int) {
+        if let oldName = tracks[idx].coverFileName {
+            try? fm.removeItem(at: coversDir.appendingPathComponent(oldName))
+            imageCache.removeObject(forKey: oldName as NSString)
+        }
+        let square = squareCoverImage(image, size: 600)
+        let fileName = "\(tracks[idx].id.uuidString)_\(Int(Date().timeIntervalSince1970)).jpg"
+        let dest = coversDir.appendingPathComponent(fileName)
+        if let data = square.jpegData(compressionQuality: 0.85) {
+            try? data.write(to: dest)
+            imageCache.setObject(square, forKey: fileName as NSString)
+            tracks[idx].coverFileName = fileName
+        }
+    }
+
+    private func ingestFile(
+        from sourceURL: URL,
+        collection: String,
+        moveOriginal: Bool,
+        forcedExtension: String? = nil,
+        forcedFallbackTitle: String? = nil
+    ) -> Track? {
         let id = UUID()
-        let ext = sourceURL.pathExtension.isEmpty ? "mp3" : sourceURL.pathExtension.lowercased()
+        let extCandidate = (forcedExtension ?? sourceURL.pathExtension).lowercased()
+        let ext = extCandidate.isEmpty ? "mp3" : extCandidate
         let audioFileName = "\(id.uuidString).\(ext)"
         let destURL = audioDir.appendingPathComponent(audioFileName)
 
@@ -191,7 +338,9 @@ final class LibraryStore: ObservableObject {
             return nil
         }
 
-        let fallbackTitle = sourceURL.deletingPathExtension().lastPathComponent
+        let fallbackTitle = (forcedFallbackTitle?.isEmpty == false)
+            ? forcedFallbackTitle!
+            : sourceURL.deletingPathExtension().lastPathComponent
         let (embeddedTitle, embeddedCover) = extractMetadata(from: destURL)
         var coverFileName: String? = nil
 

@@ -3,11 +3,17 @@ import AVFoundation
 import MediaPlayer
 import UIKit
 
+/// Отдельный объект только для полоски прогресса, чтобы Cover Flow не перерисовывался при воспроизведении
+final class PlaybackClock: ObservableObject {
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+}
+
 final class AudioPlayer: ObservableObject {
     @Published var currentTrack: Track?
     @Published var isPlaying: Bool = false
-    @Published var currentTime: Double = 0
-    @Published var duration: Double = 0
+
+    let clock = PlaybackClock()
 
     var onNextTrack: (() -> Void)?
     var onPreviousTrack: (() -> Void)?
@@ -17,20 +23,32 @@ final class AudioPlayer: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var isScrubbing = false
+    private var isTimeUpdatesEnabled = true
     private var currentCover: UIImage?
+    private var audioSessionConfigured = false
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = false
-        configureAudioSession()
         configureRemoteCommands()
-        observePeriodicTime()
         observeInterruptions()
+        installTimeObserver()
     }
 
     deinit {
-        if let obs = timeObserver { player.removeTimeObserver(obs) }
+        removeTimeObserver()
         if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = interruptionObserver { NotificationCenter.default.removeObserver(obs) }
+    }
+
+    func setTimeUpdatesEnabled(_ enabled: Bool) {
+        guard isTimeUpdatesEnabled != enabled else { return }
+        isTimeUpdatesEnabled = enabled
+        if enabled {
+            syncClockFromPlayer()
+            installTimeObserver()
+        } else {
+            removeTimeObserver()
+        }
     }
 
     func load(track: Track, url: URL, cover: UIImage?, autoPlay: Bool) {
@@ -44,10 +62,10 @@ final class AudioPlayer: ObservableObject {
 
         currentTrack = track
         currentCover = cover
-        currentTime = 0
+        clock.currentTime = 0
 
         let rawDuration = item.asset.duration.seconds
-        duration = (rawDuration.isFinite && rawDuration > 0) ? rawDuration : 0
+        clock.duration = (rawDuration.isFinite && rawDuration > 0) ? rawDuration : 0
 
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -83,7 +101,7 @@ final class AudioPlayer: ObservableObject {
 
     func play() {
         guard currentTrack != nil else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
+        activateAudioSessionIfNeeded()
         player.play()
         isPlaying = true
         updateNowPlayingInfo()
@@ -92,6 +110,7 @@ final class AudioPlayer: ObservableObject {
     func pause() {
         player.pause()
         isPlaying = false
+        syncClockFromPlayer()
         updateNowPlayingInfo()
     }
 
@@ -101,8 +120,8 @@ final class AudioPlayer: ObservableObject {
         currentTrack = nil
         currentCover = nil
         isPlaying = false
-        currentTime = 0
-        duration = 0
+        clock.currentTime = 0
+        clock.duration = 0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -111,24 +130,29 @@ final class AudioPlayer: ObservableObject {
     }
 
     func scrub(to seconds: Double) {
-        currentTime = max(0, min(seconds, duration))
+        clock.currentTime = max(0, min(seconds, clock.duration))
     }
 
     func endScrubbing(at seconds: Double) {
-        let clamped = max(0, min(seconds, duration))
+        let clamped = max(0, min(seconds, clock.duration))
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             DispatchQueue.main.async {
                 self?.isScrubbing = false
-                self?.currentTime = clamped
+                self?.clock.currentTime = clamped
                 self?.updateNowPlayingInfo()
             }
         }
     }
 
-    private func configureAudioSession() {
+    // MARK: - Background Audio & Lock Screen
+
+    private func activateAudioSessionIfNeeded() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [])
+        if !audioSessionConfigured {
+            try? session.setCategory(.playback, mode: .default, options: [])
+            audioSessionConfigured = true
+        }
         try? session.setActive(true)
     }
 
@@ -176,18 +200,37 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
-    private func observePeriodicTime() {
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+    private func installTimeObserver() {
+        guard timeObserver == nil else { return }
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             guard let self = self, !self.isScrubbing else { return }
             let sec = time.seconds
             if sec.isFinite && sec >= 0 {
-                self.currentTime = sec
+                self.clock.currentTime = sec
             }
             if let itemDuration = self.player.currentItem?.duration.seconds,
                itemDuration.isFinite && itemDuration > 0 {
-                self.duration = itemDuration
+                self.clock.duration = itemDuration
             }
+        }
+    }
+
+    private func removeTimeObserver() {
+        if let obs = timeObserver {
+            player.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+    }
+
+    private func syncClockFromPlayer() {
+        let sec = player.currentTime().seconds
+        if sec.isFinite && sec >= 0 {
+            clock.currentTime = sec
+        }
+        if let itemDuration = player.currentItem?.duration.seconds,
+           itemDuration.isFinite && itemDuration > 0 {
+            clock.duration = itemDuration
         }
     }
 
@@ -223,11 +266,14 @@ final class AudioPlayer: ObservableObject {
             return
         }
 
+        let elapsed = player.currentTime().seconds
+        let safeElapsed = (elapsed.isFinite && elapsed >= 0) ? elapsed : clock.currentTime
+
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.collectionName,
-            MPMediaItemPropertyPlaybackDuration: duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPMediaItemPropertyPlaybackDuration: clock.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: safeElapsed,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
 
